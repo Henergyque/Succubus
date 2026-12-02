@@ -410,7 +410,7 @@ const insertCaptures = db.prepare(`
 `);
 
 // paliers, dans l'ordre de l'histoire : tout autre identifiant est ignore
-const MILESTONES = ['contrat_oneira', 'fin_jeu1', 'debut_jeu2', 'fin_jeu2', 'contrat_saphia', 'debut_jeu3'];
+const MILESTONES = ['contrat_oneira', 'fin_jeu1', 'debut_jeu2', 'fin_jeu2', 'contrat_saphia', 'debut_jeu3', 'fin_06x'];
 const MILESTONE_SET = new Set(MILESTONES);
 
 // liens que le jeu sait ouvrir : tout le reste est ignore plutot que stocke
@@ -1260,6 +1260,27 @@ app.post('/v1/admin/reset', adminLimiter, requireAdmin, (req, res) => {
   res.json({ ok: true, deleted, vacuumed });
 });
 
+/* Efface les mesures d'UN joueur pour UNE version (sessions de test d'un build
+   pas encore sorti, par exemple). La version est obligatoire : sans elle on
+   effacerait aussi l'historique legitime du joueur. */
+const PLAYER_VERSION_TABLES = ['deaths', 'endings', 'bonuses', 'player_zones', 'link_clicks', 'milestones', 'captures'];
+app.delete('/v1/admin/player/:playerId', adminLimiter, requireAdmin, (req, res) => {
+  const playerId = String(req.params.playerId || '').trim().slice(0, 64);
+  const version = String(req.query.version || '').trim().slice(0, 32);
+  if (!playerId || !version) return res.status(400).json({ error: 'playerId et ?version= obligatoires' });
+  const deleted = {};
+  db.transaction(() => {
+    deleted.events = db.prepare('DELETE FROM events WHERE session_id IN (SELECT id FROM sessions WHERE player_id = ? AND version = ?)').run(playerId, version).changes;
+    for (const t of PLAYER_VERSION_TABLES) deleted[t] = db.prepare('DELETE FROM ' + t + ' WHERE player_id = ? AND version = ?').run(playerId, version).changes;
+    deleted.sessions = db.prepare('DELETE FROM sessions WHERE player_id = ? AND version = ?').run(playerId, version).changes;
+    // plus aucune session dans cette version : son record de joueurs simultanes n'a plus de sens
+    if (!db.prepare('SELECT 1 FROM sessions WHERE version = ? LIMIT 1').get(version)) {
+      deleted.record_concurrent = db.prepare('DELETE FROM meta WHERE k = ?').run('record_concurrent:' + version).changes;
+    }
+  })();
+  res.json({ ok: true, playerId, version, deleted });
+});
+
 /* Version affichee par le dashboard. Corps vide ou "all" pour tout revoir. */
 app.get('/v1/admin/tracked-version', adminLimiter, requireAdmin, (req, res) => {
   res.json({ trackedVersion: trackedVersion() });
@@ -1775,7 +1796,7 @@ app.get('/v1/stats/sessions/distribution', adminLimiter, requireAdmin, (req, res
 const DEFAULT_ZONE_LABELS = {
   intro: 'Intro / Maison', jeu1: 'Trial 1', jeu2_hub: 'Trial 2 — Hub',
   jeu2_gauche: 'Trial 2 — Left', jeu2_droite: 'Trial 2 — Right', jeu2_arbre: 'Trial 2 — Tree',
-  endgame: 'Endgame', speciales: 'Special rooms', unknown: 'Unknown'
+  endgame: 'Endgame', jeu3: 'Trial 3 — Desert', speciales: 'Special rooms', unknown: 'Unknown'
 };
 
 app.get('/v1/admin/zones', adminLimiter, requireAdmin, (req, res) => {
