@@ -319,7 +319,18 @@ function editionOf(v) {
   if (typeof v !== 'string' || !/^\d+(\.\d+)*/.test(v)) return null;
   return String(v).localeCompare(EDITION_FULL_FROM, undefined, { numeric: true }) < 0 ? 'demo' : 'full';
 }
-db.function('sg_edition', { deterministic: true }, (v) => editionOf(v));
+/* Memoise : SQLite l'appelle pour chaque session lue, et localeCompare avec
+   options est tres lent, alors qu'il n'existe qu'une poignee de versions. */
+const _editionCache = new Map();
+db.function('sg_edition', { deterministic: true }, (v) => {
+  let ed = _editionCache.get(v);
+  if (ed === undefined) {
+    if (_editionCache.size >= 1000) _editionCache.clear();
+    ed = editionOf(v);
+    _editionCache.set(v, ed);
+  }
+  return ed;
+});
 const versionMatch = (col) => '(' + TRACKED + ' IS NULL OR ' + col + ' = ' + TRACKED +
   ' OR (' + TRACKED + " IN ('demo','full') AND sg_edition(" + col + ') = ' + TRACKED + '))';
 
@@ -757,21 +768,31 @@ function dropoffStats(rangeMs) {
    Une session compte dans un intervalle si elle en chevauche une partie. Sa fin
    est end_ts quand elle s'est fermee proprement, sinon le dernier signe de vie. */
 function concurrentHistory(rangeMs, bucketMs) {
+  /* Une seule lecture des sessions : +1 a l'intervalle d'ouverture, -1 apres
+     celui de fermeture, puis somme courante. L'ancienne version relisait toutes
+     les sessions pour CHAQUE point et figeait le serveur pres d'une minute en
+     filtre demo / full. */
   const now = Date.now();
   const since = Math.floor((now - rangeMs) / bucketMs) * bucketMs;
-  return db.prepare(`
-    WITH RECURSIVE buckets(b) AS (
-      SELECT ?
-      UNION ALL
-      SELECT b + ? FROM buckets WHERE b + ? <= ?
-    )
-    SELECT b AS bucket,
-           (SELECT COUNT(*) FROM v_sessions s
-             WHERE s.start_ts < b + ?
-               AND COALESCE(s.end_ts, s.last_seen) >= b) AS count
-    FROM buckets
-    ORDER BY b ASC
-  `).all(since, bucketMs, bucketMs, now, bucketMs);
+  const n = Math.floor((now - since) / bucketMs) + 1;
+  const delta = new Array(n + 1).fill(0);
+  const sessions = db.prepare(`
+    SELECT start_ts AS a, COALESCE(end_ts, last_seen) AS z
+    FROM v_sessions
+    WHERE COALESCE(end_ts, last_seen) >= ? AND start_ts < ?
+  `).iterate(since, since + n * bucketMs);
+  for (const s of sessions) {
+    const from = Math.max(0, Math.floor((s.a - since) / bucketMs));
+    const to = Math.min(n - 1, Math.floor((s.z - since) / bucketMs));
+    if (to >= from) { delta[from]++; delta[to + 1]--; }
+  }
+  const points = [];
+  let running = 0;
+  for (let k = 0; k < n; k++) {
+    running += delta[k];
+    points.push({ bucket: since + k * bucketMs, count: running });
+  }
+  return points;
 }
 
 const LATEST_DASHBOARD_VERSION = process.env.DASHBOARD_LATEST_VERSION || '1.0.0';
